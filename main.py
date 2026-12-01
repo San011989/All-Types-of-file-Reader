@@ -37,7 +37,7 @@ COLLECTION_NAME = "doc_qa_cosine"
 # Cleaned copies of CSV/Excel tables (used for "show me the data").
 TABLES_DIR = os.getenv("TABLES_DIR", "./tables")
 
-st.set_page_config(page_title="Document Question with RAG", page_icon="📖", layout="wide")
+st.set_page_config(page_title="AI-POWERED DOCUMENT ANALYZER AND INTELLIGENCE SYSTEM", page_icon="📖", layout="wide")
 
 st.markdown(
     """
