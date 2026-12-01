@@ -37,7 +37,7 @@ COLLECTION_NAME = "doc_qa_cosine"
 # Cleaned copies of CSV/Excel tables (used for "show me the data").
 TABLES_DIR = os.getenv("TABLES_DIR", "./tables")
 
-st.set_page_config(page_title="AI-POWERED DOCUMENT ANALYZER AND INTELLIGENCE SYSTEM", page_icon="📖", layout="wide")
+st.set_page_config(page_title="AI-POWERED DOCUMENT ANALYZER", page_icon="📖", layout="wide")
 
 st.markdown(
     """
@@ -45,7 +45,7 @@ st.markdown(
     .main-title {text-align:center; font-size:40px; font-weight:bold; margin-bottom:5px;}
     .subtitle {text-align:center; font-size:18px; color:gray; margin-bottom:30px;}
     </style>
-    <div class="main-title">📖 Document Question with RAG</div>
+    <div class="main-title">📖 AI-POWERED DOCUMENT ANALYZER AND INTELLIGENCE SYSTEM</div>
     <div class="subtitle">Ask questions strictly based on your uploaded PDF, CSV, Excel or text files.</div>
     """,
     unsafe_allow_html=True,
