@@ -273,8 +273,14 @@ def process_file(name: str, data: bytes, chunk_size: int, chunk_overlap: int, pr
 # RETRIEVAL
 # =========================================================
 
-def format_documents(docs):
-    out = []
+# gpt-4o-mini accepts 128k tokens. Hindi / table text costs ~1 token per 1-3 characters,
+# so the context is capped in characters to stay far below the limit.
+MAX_CONTEXT_CHARS = 90000      # whole context sent to the model
+MAX_DOC_CHARS = 8000           # one chunk (a wide table's schema can be huge)
+
+
+def format_documents(docs, max_chars=MAX_CONTEXT_CHARS):
+    out, used, omitted = [], 0, 0
     for i, doc in enumerate(docs, start=1):
         m = doc.metadata or {}
         where = f"Source: {m.get('source', 'Unknown')}"
@@ -284,7 +290,18 @@ def format_documents(docs):
             where += f", Sheet: {m['sheet']}"
         if m.get("row_start"):
             where += f", Rows: {m['row_start']}-{m['row_end']}"
-        out.append(f"Document {i}\n{where}\nContent:\n{doc.page_content}")
+        content = doc.page_content
+        if len(content) > MAX_DOC_CHARS:
+            content = content[:MAX_DOC_CHARS] + "\n[... chunk shortened to fit the model limit ...]"
+        block = f"Document {i}\n{where}\nContent:\n{content}"
+        if used + len(block) > max_chars:
+            omitted += 1
+            continue
+        out.append(block)
+        used += len(block)
+    if omitted:
+        out.append(f"[{omitted} more chunk(s) left out to fit the model limit. "
+                   "Tell the user the answer may be partial and suggest a more specific question.]")
     return "\n\n".join(out)
 
 
@@ -670,6 +687,18 @@ def generate_answer(question, k, threshold, temp):
 
     if is_overview_query(question):
         overview = get_overview_docs()
+        # Only the files the search actually touched (all files if nothing matched),
+        # each overview capped, so many / wide files cannot flood the context.
+        touched = {(d.metadata or {}).get("source") for d in docs}
+        overview = [d for d in overview if (d.metadata or {}).get("source") in touched] or overview
+        total, trimmed = 0, []
+        for d in overview:
+            if total >= 30000:
+                break
+            text = d.page_content[:6000]
+            total += len(text)
+            trimmed.append(Document(page_content=text, metadata=d.metadata))
+        overview = trimmed
         seen = {d.page_content for d in overview}
         docs = overview + [d for d in docs if d.page_content not in seen]
 
@@ -683,10 +712,14 @@ def generate_answer(question, k, threshold, temp):
         }
 
     chain = RAG_PROMPT | get_llm(temp) | StrOutputParser()
-    answer = chain.invoke({
-        "context": format_documents(docs),
-        "question": question,
-    })
+    try:
+        answer = chain.invoke({"context": format_documents(docs), "question": question})
+    except Exception as error:
+        if "context length" not in str(error).lower() and "maximum context" not in str(error).lower():
+            raise
+        # still too long (e.g. very dense Hindi text): retry with a much smaller context
+        answer = chain.invoke({"context": format_documents(docs, max_chars=30000),
+                               "question": question})
     return {
         "answer": answer,
         "source_type": "📚 RAG — Uploaded Documents",
