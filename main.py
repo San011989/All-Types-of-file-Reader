@@ -22,7 +22,8 @@ from PIL import Image
 
 from loaders import (SUPPORTED_EXTS, TABULAR_EXTS, TEXT_EXTS, get_ext, load_tabular, load_tables,
                      load_text, save_tables, delete_tables, tables_to_markdown, load_pptx)
-from reports import (has_devanagari, is_compile_query, extract_markdown_tables, load_stored_frames,
+from reports import (is_chart_query, is_forecast_query, data_gate, make_chart, forecast_table,
+                     has_devanagari, is_compile_query, extract_markdown_tables, load_stored_frames,
                      make_plan, apply_plan, extract_table_from_text, to_excel_bytes, to_csv_bytes,
                      to_csv_zip_bytes, file_stamp)
 
@@ -141,7 +142,7 @@ Rules:
 6. Mention the source file (and page / sheet) when it helps.
 7. The user may write commands instead of questions ("show", "list", "summarize"). Treat them as requests: if the context holds the requested data, present it (rows as a Markdown table) instead of refusing.
 8. LANGUAGE: reply in the language of the user's question. Hindi (Devanagari) question -> Hindi answer; Hinglish (Hindi in English letters) -> Hinglish. The context may be in another language: translate your explanation, but keep names, numbers, dates, IDs and column headers exactly as in the source.
-9. FORMAT: start with the direct answer. When the answer has several records, values or columns, give ONE clean Markdown table (header row, one row per record, no merged cells, no blank rows) so it can be exported. Add a one-line note with the number of rows shown. Keep prose short; do not repeat the question or add outside knowledge.
+9. FORMAT: start with the direct answer. When the answer has several records, values or columns, give ONE clean Markdown table (header row, one row per record, no merged cells, no blank rows) so it can be exported. Add a one-line note with the number of rows shown. Do not use Markdown headings (#, ##): use a bold line if a title is needed. Keep prose short; do not repeat the question or add outside knowledge.
 10. COMPLETENESS: never drop, merge or round rows or values that are in the context. If the context holds only part of the data needed for a full list or report, say so and suggest asking "compile all the data" so the complete stored table is used.
 
 Context:
@@ -639,9 +640,11 @@ def stored_tables_summary(max_tables=60):
     return "\n".join(lines)
 
 
-def compile_report(question):
-    """'Compile all the data' style requests -> exact tables (never typed by the LLM)."""
-    frames = load_stored_frames(TABLES_DIR)
+def compile_report(question, frames=None):
+    """Data requests (compile / lookup / chart / forecast) -> exact tables from the
+    stored file tables. The LLM only writes a plan; pandas produces every value."""
+    if frames is None:
+        frames = load_stored_frames(TABLES_DIR)
     sources = list_indexed_sources()
     text_sources = [n for n in sources if get_ext(n) not in TABULAR_EXTS]
     if not frames and not text_sources:
@@ -671,8 +674,38 @@ def compile_report(question):
             if truncated:
                 notes.append("The file is very long: only the first part was compiled."
                              if not hindi else "फ़ाइल बहुत बड़ी है: केवल शुरुआती हिस्सा संकलित हुआ।")
-    if not tables:
-        return None
+    if not any(not df.empty for _, df in tables):
+        if not notes:
+            return None
+        # the plan found nothing: say so plainly (e.g. a district that is not in the file)
+        text = ("No matching data found in the uploaded file(s).\n\n" if not hindi
+                else "अपलोड की गई फ़ाइल में मेल खाता डेटा नहीं मिला।\n\n")
+        return {"answer": text + "\n".join(f"- {n}" for n in dict.fromkeys(notes)),
+                "source_type": "📑 Exact data lookup", "documents": [], "scores": [],
+                "query": question, "tables": []}
+    tables = [(t, df) for t, df in tables if not df.empty] or tables
+
+    chart = None
+    forecast_spec = plan.get("forecast")
+    if is_forecast_query(question) or forecast_spec:
+        periods = forecast_spec.get("periods", 3) if isinstance(forecast_spec, dict) else 3
+        found = None
+        for cand_title, cand_df in list(tables) + list(frames):
+            result = forecast_table(cand_df, periods)
+            if result:
+                found = (cand_title,) + result
+                break
+        if found:
+            tables = [(f"Forecast - {found[0]}", found[1])]
+            chart = found[2]
+            notes.append(found[3])
+        else:
+            notes.append("No month-wise series (Apr-26, May-26 ...) was found for this request, "
+                         "so a forecast cannot be made from this file.")
+    elif is_chart_query(question) or plan.get("chart"):
+        chart = make_chart(tables[0][1], plan.get("chart"))
+        if chart is None:
+            notes.append("This data has no numeric columns that can be plotted.")
 
     title = plan.get("title") or ("Compiled report" if not hindi else "संकलित रिपोर्ट")
     head = f"### {title}" if not hindi else f"### {title}"
@@ -690,7 +723,7 @@ def compile_report(question):
         "answer": "\n".join(lines),
         "source_type": "📑 Compiled report (exact data)",
         "documents": [], "scores": [], "query": question,
-        "tables": tables, "show_tables": True,
+        "tables": tables, "show_tables": True, "chart": chart,
     }
 
 
@@ -725,8 +758,23 @@ def generate_answer(question, k, threshold, temp):
         }
 
     # STEP 1b: "compile all the data" / report requests -> exact tables + downloads.
-    if is_compile_query(question):
-        compiled = compile_report(question)
+    stored_frames = load_stored_frames(TABLES_DIR)
+
+    # "isse chart plot kar sakte ho?" -> chart the table of the previous answer
+    if is_chart_query(question) and not data_gate(question, stored_frames):
+        for prev in reversed(st.session_state.messages[:-1]):
+            prev_tables = [(t, d) for t, d in (prev.get("tables") or []) if not d.empty]
+            if prev.get("role") == "assistant" and prev_tables:
+                chart = make_chart(prev_tables[0][1])
+                if chart:
+                    return {"answer": f"Chart of the previous result: **{prev_tables[0][0]}**",
+                            "source_type": "📈 Chart from previous result", "documents": [],
+                            "scores": [], "query": question, "tables": [], "chart": chart}
+                break
+
+    if (is_compile_query(question) or is_chart_query(question) or is_forecast_query(question)
+            or data_gate(question, stored_frames)):
+        compiled = compile_report(question, stored_frames)
         if compiled:
             return compiled
 
@@ -820,6 +868,11 @@ def generate_answer(question, k, threshold, temp):
 # RESULT TABLES + DOWNLOAD BUTTONS
 # =========================================================
 
+def render_chart(chart):
+    if chart and chart.get("data") is not None and not chart["data"].empty:
+        (st.line_chart if chart.get("type") == "line" else st.bar_chart)(chart["data"])
+
+
 def render_result_tables(tables, key, show=False):
     """Optionally show tables (interactive), then CSV / Excel download buttons."""
     if not tables:
@@ -898,7 +951,7 @@ with st.sidebar:
     st.header("⚙️ Settings")
     temperature = st.slider("Temperature", 0.0, 1.0, 0.0, 0.1)
 
-    st.caption("App build: 2026-12-04-c (overview fix)")
+    st.caption("App build: 2026-12-04-d (pptx tables, charts, forecast)")
     st.header("📚 RAG Settings")
     top_k = st.slider("Chunks to retrieve", 1, 20, 8, 1)
     relevance_threshold = st.slider(
@@ -923,6 +976,8 @@ for msg_index, message in enumerate(st.session_state.messages):
             st.caption(message["source_type"])
         if message["role"] == "assistant" and message.get("tables"):
             render_result_tables(message["tables"], msg_index, message.get("show_tables", False))
+        if message["role"] == "assistant" and message.get("chart"):
+            render_chart(message["chart"])
 
 ready = count_chunks() > 0
 if not ready:
@@ -947,6 +1002,7 @@ if query:
                 result_tables = result.get("tables") or []
                 msg_index = len(st.session_state.messages)   # index this reply will have
                 render_result_tables(result_tables, msg_index, result.get("show_tables", False))
+                render_chart(result.get("chart"))
 
                 with st.expander("🛠️ Debug Info & Retrieved Chunks"):
                     st.write(f"**Search query used:** {result['query']}")
@@ -963,7 +1019,8 @@ if query:
                 st.session_state.messages.append({
                     "role": "assistant", "content": result["answer"],
                     "source_type": result["source_type"],
-                    "tables": result_tables, "show_tables": result.get("show_tables", False)})
+                    "tables": result_tables, "show_tables": result.get("show_tables", False),
+                    "chart": result.get("chart")})
             except Exception as e:
                 st.error("An error occurred while generating the answer.")
                 st.exception(e)
