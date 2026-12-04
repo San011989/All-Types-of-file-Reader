@@ -58,6 +58,50 @@ def is_compile_query(question: str) -> bool:
     return any(k in question for k in _COMPILE_HINDI)
 
 
+_CHART_REGEX = [r"\b(chart|plot|plotting|graph|histogram|visuali[sz]\w*|bar\s*chart|line\s*chart|pie)\b"]
+_CHART_HINDI = ["ग्राफ", "चार्ट", "आलेख", "प्लॉट"]
+_FORECAST_REGEX = [r"\b(predict\w*|forecast\w*|projection|projected|trend|future|next\s+(month|months|quarter|year))\b"]
+_FORECAST_HINDI = ["भविष्य", "अनुमान", "पूर्वानुमान", "भविष्यवाणी"]
+
+
+def is_chart_query(question: str) -> bool:
+    q = (question or "").lower()
+    return any(re.search(p, q) for p in _CHART_REGEX) or any(k in question for k in _CHART_HINDI)
+
+
+def is_forecast_query(question: str) -> bool:
+    q = (question or "").lower()
+    return any(re.search(p, q) for p in _FORECAST_REGEX) or any(k in question for k in _FORECAST_HINDI)
+
+
+def _alnum(text) -> str:
+    return re.sub(r"[^0-9a-z\u0900-\u097f]", "", str(text).lower())
+
+
+_GATE_STOP = {"name", "the", "and", "for", "wise", "with", "from", "item", "value", "column", "total"}
+
+
+def data_gate(question: str, frames) -> bool:
+    """Cheap check: does the question mention a column / measure of a stored table
+    (mr1 == MR-1)? Hindi (Devanagari) questions always pass: the planner decides."""
+    if not frames:
+        return False
+    if has_devanagari(question):
+        return True
+    vocab = set()
+    for _, df in frames:
+        for col in df.columns:
+            whole = _alnum(col)
+            if len(whole) >= 2:
+                vocab.add(whole)
+            for word in re.split(r"[\s/()_%\-]+", str(col)):
+                w = _alnum(word)
+                if len(w) >= 3 and w not in _GATE_STOP:
+                    vocab.add(w)
+    tokens = (_alnum(t) for t in re.split(r"[\s,;:/()]+", question or ""))
+    return any(t in vocab for t in tokens if len(t) >= 2 and t not in _GATE_STOP)
+
+
 # ---------------------------------------------------------------------
 # Number handling + export
 # ---------------------------------------------------------------------
@@ -96,7 +140,9 @@ def _slug(text: str) -> str:
 
 
 def _sheet_name(title: str, used: set) -> str:
-    base = re.sub(r"[\[\]:*?/\\]", " ", title).strip()[:31] or "Sheet"
+    base = re.sub(r"[\[\]:*?/\\]", " ", title).strip() or "Sheet"
+    if len(base) > 31:                       # keep the start and the end ("... Table 2")
+        base = base[:18].rstrip() + "…" + base[-12:].lstrip()
     name, n = base, 2
     while name.lower() in used:
         suffix = f" ({n})"
@@ -221,9 +267,11 @@ def load_stored_frames(directory: str) -> list:
             continue
         if df.empty:
             continue
-        source, _, sheet = fname[:-4].partition("__")
-        frames.append((f"{source} — {sheet}", df))
-    return frames
+        stem = fname[:-4]
+        source, _, sheet = stem.partition("@@") if "@@" in stem else stem.partition("__")
+        frames.append((source, sheet.replace("_", " "), df))
+    one_file = len({f[0] for f in frames}) == 1
+    return [((sheet if one_file else f"{source} — {sheet}"), df) for source, sheet, df in frames]
 
 
 # ---------------------------------------------------------------------
@@ -253,9 +301,15 @@ Return ONLY a JSON object (the word JSON is required):
     "group_by": ["exact column names"],
     "metrics": [{"column": "exact column name", "func": "sum|mean|count|min|max"}]}
  ],
- "combine": false
+ "combine": false,
+ "chart": null or {"type": "bar|line", "x": "exact column name", "y": ["exact column names"]},
+ "forecast": null or {"periods": 3}
 }
 Rules:
+- Match the user's words to column names ignoring case, spaces and hyphens (mr1 = MR-1, penta 3 = Penta-3). Table titles show the slide topic: use them to choose tables.
+- Prefer the primary data table(s) (e.g. coverage per UPHC) over chart-data, discrepancy or top/bottom-10 tables unless the user asks for those. Use at most 4 tables unless the user asks for everything.
+- "chart" only if the user asks for a chart / plot / graph. "forecast" only if the user asks to predict / forecast / project: choose a table whose columns are months (e.g. Apr-26, May-26 ...), filter it to the requested district / UPHC.
+- Explanatory questions (why, how, explain, summarise in words) are not compilations: return {"compile": false}.
 - If the request is only a plain question wanting a short answer, not a compilation / list / table / report, return {"compile": false}.
 - If the user wants all / complete / compiled data: columns null, no filters, no group_by, include every relevant table.
 - Column names must match the catalog exactly. Filter values must be written the way they appear in the data (translate Hindi words to the matching data values).
@@ -265,13 +319,17 @@ Rules:
 
 def build_catalog(frames, max_cols: int = 60) -> str:
     lines = []
+    many = len(frames) > 25                      # keep the catalog small for big decks
     for i, (title, df) in enumerate(frames):
         lines.append(f"[{i}] {title} | {len(df)} rows | {len(df.columns)} columns")
-        for col in list(df.columns)[:max_cols]:
+        for j, col in enumerate(list(df.columns)[:max_cols]):
+            if many and j >= 6:
+                lines.append("    - " + ", ".join(map(str, list(df.columns)[6:max_cols])))
+                break
             s = df[col].astype(str)
             uniq = s[s.str.strip() != ""].unique()
-            sample = ", ".join(map(str, uniq[:6]))
-            lines.append(f"    - {col}  (e.g. {sample[:80]})")
+            sample = ", ".join(map(str, uniq[: (3 if many else 6)]))
+            lines.append(f"    - {col}  (e.g. {sample[:60 if many else 80]})")
         if len(df.columns) > max_cols:
             lines.append(f"    ... and {len(df.columns) - max_cols} more columns")
     return "\n".join(lines) or "(none)"
@@ -315,6 +373,21 @@ def _resolve_col(df, name):
     return low.get(str(name).casefold().strip())
 
 
+def _fuzzy_score(a: str, b: str) -> float:
+    """How well does `a` appear inside `b` (spaces ignored)? 1.0 = exact substring."""
+    from difflib import SequenceMatcher
+    a, b = a.replace(" ", ""), b.replace(" ", "")
+    if not a or not b:
+        return 0.0
+    if a in b:
+        return 1.0
+    best = 0.0
+    for size in (len(a) - 1, len(a), len(a) + 1):
+        for i in range(max(1, len(b) - size + 1)):
+            best = max(best, SequenceMatcher(None, a, b[i:i + size]).ratio())
+    return best
+
+
 def _apply_filters(df, filters, notes):
     for f in filters or []:
         if not isinstance(f, dict):
@@ -342,7 +415,20 @@ def _apply_filters(df, filters, notes):
             mask = s.map(_cf) != _cf(val)
         else:
             mask = s.map(_cf) == _cf(val)
-        df = df[mask.fillna(False)]
+        mask = mask.fillna(False)
+        if op in ("eq", "contains") and not mask.any():
+            uniq = list(dict.fromkeys(s[s.str.strip() != ""]))
+            scored = sorted(((_fuzzy_score(_cf(val), _cf(u)), u) for u in uniq), reverse=True)
+            if scored and scored[0][0] >= 0.78:
+                top = scored[0][0]
+                pick = [u for sc, u in scored if sc >= top - 0.02][:5]
+                mask = s.isin(pick)
+                notes.append(f"No exact match for '{val}' in '{col}'; used the closest value(s): "
+                             + ", ".join(pick))
+            elif len(uniq) <= 15:
+                notes.append(f"No row has '{val}' in '{col}'. Values available there: "
+                             + ", ".join(map(str, uniq)))
+        df = df[mask]
     return df
 
 
@@ -475,3 +561,93 @@ def extract_table_from_text(llm_json, question: str, batches: list, max_batches:
         return title, None, truncated
     df = pd.DataFrame(rows, columns=_dedupe_headers(columns), dtype=str).drop_duplicates()
     return title, df.reset_index(drop=True), truncated
+
+
+# ---------------------------------------------------------------------
+# Charts and a simple forecast
+# ---------------------------------------------------------------------
+
+def _pnum(series: pd.Series) -> pd.Series:
+    """Numbers inside text: '1,200' '23.9%' '+1.0%' '-5.4%' -> float."""
+    text = series.astype(str).str.replace(r"[,%\s]", "", regex=True).str.replace("+", "", regex=False)
+    return pd.to_numeric(text, errors="coerce")
+
+
+def make_chart(df: pd.DataFrame, spec=None, max_rows: int = 60):
+    """{'type','data'} for st.bar_chart / st.line_chart, or None."""
+    if df is None or df.empty:
+        return None
+    spec = spec if isinstance(spec, dict) else {}
+    x = _resolve_col(df, spec.get("x")) if spec.get("x") else None
+    if x is None:
+        x = next((c for c in df.columns if _pnum(df[c]).notna().mean() < 0.7), df.columns[0])
+    ys = [c for c in (_resolve_col(df, c) for c in (spec.get("y") or [])) if c and c != x]
+    if not ys:
+        ys = [c for c in df.columns if c != x and _pnum(df[c]).notna().mean() >= 0.7][:6]
+    if not ys:
+        return None
+    labels, seen = [], {}
+    for v in df[x].astype(str).head(max_rows):
+        seen[v] = seen.get(v, 0) + 1
+        labels.append(v if seen[v] == 1 else f"{v} ({seen[v]})")
+    data = pd.DataFrame({c: _pnum(df[c]).head(max_rows).to_numpy() for c in ys}, index=labels)
+    data.index.name = str(x)
+    kind = str(spec.get("type", "bar")).lower()
+    return {"type": "line" if kind == "line" else "bar", "data": data}
+
+
+_MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+
+
+def _month_col(name):
+    m = re.search(r"([A-Za-z]{3})[a-z]*[-'’ /]*(\d{2}|\d{4})\s*$", str(name))
+    if not m or m.group(1).lower() not in _MONTHS:
+        return None
+    year = int(m.group(2))
+    return (year + 2000 if year < 100 else year, _MONTHS.index(m.group(1).lower()) + 1)
+
+
+def forecast_table(df: pd.DataFrame, periods: int = 3):
+    """Linear-trend forecast for month-wise columns (Apr-26, May-26 ...).
+    Returns (table, chart, note) or None when the table has no month columns."""
+    import numpy as np
+    time_cols = [c for c in df.columns if _month_col(c)]
+    if len(time_cols) < 3:
+        return None
+    time_cols.sort(key=_month_col)
+    id_cols = [c for c in df.columns if c not in time_cols]
+    periods = max(1, min(int(periods or 3), 6))
+    y, m = _month_col(time_cols[-1])
+    labels = []
+    for _ in range(periods):
+        m += 1
+        if m > 12:
+            m, y = 1, y + 1
+        labels.append(f"{_MONTHS[m - 1].capitalize()}-{y % 100:02d} (forecast)")
+
+    rows, chart_cols, x_hist = [], {}, np.arange(len(time_cols))
+    for _, row in df.head(10).iterrows():
+        raw = row[time_cols]
+        vals = _pnum(raw).to_numpy(dtype=float)
+        ok = ~np.isnan(vals)
+        if ok.sum() < 3:
+            continue
+        slope, intercept = np.polyfit(x_hist[ok], vals[ok], 1)
+        future = intercept + slope * np.arange(len(time_cols), len(time_cols) + periods)
+        if (vals[ok] >= 0).all():
+            future = np.clip(future, 0, None)
+        pct = raw.astype(str).str.contains("%").any()
+        fmt = (lambda v: f"{v:.1f}%") if pct else (
+            (lambda v: f"{v:.0f}") if (vals[ok] % 1 == 0).all() else (lambda v: f"{v:.2f}"))
+        rows.append({**{c: row[c] for c in id_cols}, **{c: row[c] for c in time_cols},
+                     **{lab: fmt(v) for lab, v in zip(labels, future)}})
+        name = " | ".join(str(row[c]) for c in id_cols[:2]) or f"Row {len(rows)}"
+        chart_cols[name] = list(vals) + list(future)
+    if not rows:
+        return None
+    table = pd.DataFrame(rows).astype(str)
+    index = list(time_cols) + labels
+    chart = {"type": "line", "data": pd.DataFrame(chart_cols, index=index)}
+    note = (f"Forecast = straight-line trend fitted on {len(time_cols)} months of this file "
+            f"({time_cols[0]} to {time_cols[-1]}). It is a rough indication only, not a reliable prediction.")
+    return table, chart, note

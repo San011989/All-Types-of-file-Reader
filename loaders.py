@@ -11,6 +11,7 @@ names, which is why answers were unreliable. Instead:
     simple statistics (used for summary-type questions)
 """
 import os
+import re
 from io import BytesIO
 
 import pandas as pd
@@ -215,6 +216,19 @@ def load_tables(data: bytes, filename: str) -> dict:
 # Stored copies of the cleaned tables (used to show the data directly)
 # ---------------------------------------------------------------------
 
+TABLE_SEP = "@@"   # between file name and sheet name (old versions used "__")
+
+
+def split_table_name(fname: str):
+    """'<file>@@<sheet>.csv' -> (file, sheet); understands the old '__' naming too."""
+    stem = fname[:-4] if fname.endswith(".csv") else fname
+    if TABLE_SEP in stem:
+        source, _, sheet = stem.partition(TABLE_SEP)
+    else:
+        source, _, sheet = stem.partition("__")
+    return source, sheet
+
+
 def _safe(name: str) -> str:
     return "".join(c if c.isalnum() or c in "-_." else "_" for c in name)
 
@@ -223,16 +237,16 @@ def save_tables(directory: str, source: str, frames: dict):
     os.makedirs(directory, exist_ok=True)
     delete_tables(directory, source)
     for sheet, df in frames.items():
-        path = os.path.join(directory, f"{_safe(source)}__{_safe(sheet)}.csv")
+        path = os.path.join(directory, f"{_safe(source)}{TABLE_SEP}{_safe(sheet)}.csv")
         df.to_csv(path, index=False, encoding="utf-8-sig")
 
 
 def delete_tables(directory: str, source: str):
     if not os.path.isdir(directory):
         return
-    prefix = f"{_safe(source)}__"
+    prefixes = (f"{_safe(source)}{TABLE_SEP}", f"{_safe(source)}__")
     for fname in os.listdir(directory):
-        if fname.startswith(prefix):
+        if fname.startswith(prefixes):
             os.remove(os.path.join(directory, fname))
 
 
@@ -246,7 +260,7 @@ def tables_to_markdown(directory: str, limit: int = 50) -> str:
             continue
         df = pd.read_csv(os.path.join(directory, fname), dtype=str,
                          keep_default_na=False, encoding="utf-8-sig")
-        source, _, sheet = fname[:-4].partition("__")
+        source, sheet = split_table_name(fname)
         shown = df.head(limit)
         esc = lambda v: str(v).replace("|", "\\|")
         lines = [
@@ -300,6 +314,94 @@ def _walk_shapes(shapes, group_type):
             yield sh
 
 
+_NUMLIKE = re.compile(r"^[+-]?[\d.,]+\s*(%|[LlKk])?$")
+
+
+def _pptx_table_frame(tbl):
+    """PowerPoint table -> (banner_title, DataFrame). Handles a banner row, two-level
+    (merged) headers such as 'BCG' over 'HMIS % / U-WIN %', merged data cells and
+    key/value tables without a header row."""
+    nrows, ncols = len(tbl.rows), len(tbl.columns)
+    grid = [[_norm(tbl.cell(r, c).text) for c in range(ncols)] for r in range(nrows)]
+
+    def spans(r, c):
+        cell = tbl.cell(r, c)
+        return (cell.span_width, cell.span_height) if cell.is_merge_origin else (1, 1)
+
+    title, start = "", 0
+    if nrows > 1 and ncols > 1 and tbl.cell(0, 0).is_merge_origin and spans(0, 0)[0] == ncols:
+        title, start = grid[0][0], 1
+    if nrows - start <= 0:
+        return title, pd.DataFrame()
+
+    two_level = (nrows - start >= 3 and
+                 any(max(spans(start, c)) > 1 for c in range(ncols)))
+    if two_level:
+        top, cur = [], ""
+        for c in range(ncols):
+            if not tbl.cell(start, c).is_spanned:
+                cur = grid[start][c]
+            top.append(cur)
+        names = []
+        for c in range(ncols):
+            t, sub = top[c], grid[start + 1][c]
+            if not sub or sub == t:
+                names.append(t)
+            elif not t or t.lower() in ("month", "months", "period", "date", "year"):
+                names.append(sub)
+            else:
+                names.append(f"{t} - {sub}")
+        hdr_rows = 2
+    else:
+        row0 = grid[start]
+        second = [grid[r][1] for r in range(start, nrows) if ncols == 2 and grid[r][1]]
+        key_value = ncols == 2 and bool(second) and all(re.search(r"\d", v) for v in second)
+        if any(_NUMLIKE.match(v) for v in row0 if v) or key_value:
+            names = ["Item", "Value"] if ncols == 2 else [f"Column {i + 1}" for i in range(ncols)]
+            hdr_rows = 0
+        else:
+            names, hdr_rows = list(row0), 1
+
+    seen, final = {}, []
+    for i, name in enumerate(names):
+        name = name or f"Column {i + 1}"
+        if name in seen:
+            seen[name] += 1
+            name = f"{name} ({seen[name]})"
+        else:
+            seen[name] = 1
+        final.append(name)
+
+    body = []
+    for r in range(start + hdr_rows, nrows):
+        row = []
+        for c in range(ncols):
+            cell = tbl.cell(r, c)
+            value = grid[r][c]
+            if not value and cell.is_spanned:      # merged cell: repeat the merged value
+                try:
+                    value = _norm(cell.merge_origin.text)
+                except Exception:
+                    pass
+            row.append(value)
+        if any(row):
+            body.append(row)
+    return title, pd.DataFrame(body, columns=final, dtype=str)
+
+
+def _slide_label(slide, group_type, title):
+    label = title
+    if not label:
+        for sh in _walk_shapes(slide.shapes, group_type):
+            if getattr(sh, "has_text_frame", False) and sh.has_text_frame:
+                text = " ".join(sh.text_frame.text.split())
+                if text:
+                    label = text
+                    break
+    label = re.sub(r"[^\w\s\-%&+.,/]", "", label)
+    return label[:40].strip()
+
+
 def _table_text(clean: pd.DataFrame) -> str:
     lines = []
     for idx, row in enumerate(clean.itertuples(index=False), start=1):
@@ -332,16 +434,24 @@ def load_pptx(data: bytes, filename: str):
         except Exception:
             pass
         parts, t_no, c_no = [], 0, 0
+        base = f"Slide {n}"
+        try:
+            short = _slide_label(slide, MSO_SHAPE_TYPE.GROUP, title)
+            if short:
+                base += f" {short}"
+        except Exception:
+            pass
 
         for sh in _walk_shapes(slide.shapes, MSO_SHAPE_TYPE.GROUP):
             try:
                 if getattr(sh, "has_table", False) and sh.has_table:
                     t_no += 1
-                    rows = [[_norm(c.text) for c in r.cells] for r in sh.table.rows]
-                    clean, _ = _promote_header(pd.DataFrame(rows, dtype=str))
+                    banner, clean = _pptx_table_frame(sh.table)
                     if not clean.empty:
-                        frames[f"Slide {n} Table {t_no}"] = clean
-                        parts.append(f"Table {t_no}:\n" + _table_text(clean))
+                        name = f"{base} - Table {t_no}" + (f" ({banner[:30]})" if banner else "")
+                        frames[name] = clean
+                        parts.append(f"Table {t_no}" + (f" ({banner})" if banner else "") + ":\n"
+                                     + _table_text(clean))
                 elif getattr(sh, "has_chart", False) and sh.has_chart:
                     c_no += 1
                     plot = sh.chart.plots[0]
@@ -351,7 +461,7 @@ def load_pptx(data: bytes, filename: str):
                         data_cols[_norm(s.name) or f"Series {len(data_cols)}"] = [
                             "" if v is None else str(v) for v in s.values]
                     chart_df = pd.DataFrame(data_cols, dtype=str)
-                    frames[f"Slide {n} Chart {c_no}"] = chart_df
+                    frames[f"{base} - Chart {c_no}"] = chart_df
                     parts.append(f"Chart {c_no}:\n" + _table_text(chart_df))
                 elif sh.has_text_frame:
                     text = "\n".join(
