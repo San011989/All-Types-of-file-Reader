@@ -589,6 +589,40 @@ def get_text_batches(source_names, batch_chars=30000):
     return batches
 
 
+def file_contents_summary(max_lines=150):
+    """Deterministic outline of every file: first line of each slide / page.
+    Needs no LLM and works for files that were indexed before this feature existed."""
+    try:
+        res = vectorstore._collection.get(include=["documents", "metadatas"])
+    except Exception:
+        return ""
+    by_src = {}
+    for doc, m in zip(res["documents"], res["metadatas"]):
+        m = m or {}
+        if m.get("type") != "text" or m.get("page") is None:
+            continue
+        pages = by_src.setdefault(m.get("source", "Unknown"), {})
+        if m["page"] in pages:
+            continue
+        lines = [l.strip() for l in doc.splitlines() if l.strip()]
+        if lines and lines[0].startswith("[Source:"):
+            lines = lines[1:]
+        unit = m.get("unit", "Page")
+        pages[m["page"]] = (unit, " ".join(lines)[:90] if lines else "(no text)")
+    out, used = [], 0
+    for src, pages in by_src.items():
+        unit = next(iter(pages.values()))[0].lower() + "s"
+        out.append(f"FILE CONTENTS - {src}: {len(pages)} {unit}")
+        for page in sorted(pages):
+            if used >= max_lines:
+                out.append("... (outline shortened)")
+                break
+            u, text = pages[page]
+            out.append(f"- {text}" if text.startswith(u) else f"- {u} {page + 1}: {text}")
+            used += 1
+    return "\n".join(out)
+
+
 def stored_tables_summary(max_tables=60):
     """Deterministic list of the tables found in the files (CSV / Excel / PPT tables)."""
     frames = load_stored_frames(TABLES_DIR)
@@ -723,7 +757,9 @@ def generate_answer(question, k, threshold, temp):
     weak = bool(scores) and min(scores) > threshold
     if weak:
         docs = []
-    if weak or is_overview_query(question):
+    overview_mode = weak or is_overview_query(question)
+    fallback_text = ""
+    if overview_mode:
         overview = get_overview_docs()
         # Only the files the search actually touched (all files if nothing matched),
         # each overview capped, so many / wide files cannot flood the context.
@@ -738,6 +774,11 @@ def generate_answer(question, k, threshold, temp):
             trimmed.append(Document(page_content=text, metadata=d.metadata))
         overview = trimmed
         table_summary = stored_tables_summary()
+        contents = file_contents_summary()
+        if contents:
+            overview.append(Document(page_content=contents,
+                                     metadata={"source": "file outline", "type": "overview"}))
+        fallback_text = "\n\n".join(p for p in (contents, table_summary) if p)
         if table_summary:
             overview.append(Document(page_content=table_summary,
                                      metadata={"source": "stored tables", "type": "overview"}))
@@ -762,6 +803,9 @@ def generate_answer(question, k, threshold, temp):
         # still too long (e.g. very dense Hindi text): retry with a much smaller context
         answer = chain.invoke({"context": format_documents(docs, max_chars=30000),
                                "question": question})
+    if overview_mode and fallback_text and "cannot answer this question" in answer.lower():
+        # the model refused although the files exist: show the outline directly
+        answer = "Here is what the uploaded file(s) contain:\n\n```\n" + fallback_text + "\n```"
     return {
         "answer": answer,
         "source_type": "📚 RAG — Uploaded Documents",
@@ -854,6 +898,7 @@ with st.sidebar:
     st.header("⚙️ Settings")
     temperature = st.slider("Temperature", 0.0, 1.0, 0.0, 0.1)
 
+    st.caption("App build: 2026-12-04-c (overview fix)")
     st.header("📚 RAG Settings")
     top_k = st.slider("Chunks to retrieve", 1, 20, 8, 1)
     relevance_threshold = st.slider(
