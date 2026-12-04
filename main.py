@@ -3,6 +3,7 @@ import shutil
 import tempfile
 import re
 import difflib
+import unicodedata
 import pandas as pd
 from io import BytesIO
 
@@ -20,7 +21,10 @@ import pytesseract
 from PIL import Image
 
 from loaders import (SUPPORTED_EXTS, TABULAR_EXTS, TEXT_EXTS, get_ext, load_tabular, load_tables,
-                     load_text, save_tables, delete_tables, tables_to_markdown)
+                     load_text, save_tables, delete_tables, tables_to_markdown, load_pptx)
+from reports import (has_devanagari, is_compile_query, extract_markdown_tables, load_stored_frames,
+                     make_plan, apply_plan, extract_table_from_text, to_excel_bytes, to_csv_bytes,
+                     to_csv_zip_bytes, file_stamp)
 
 if not shutil.which("tesseract"):
     default_tesseract_path = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
@@ -136,6 +140,9 @@ Rules:
    "I cannot answer this question based on the provided document."
 6. Mention the source file (and page / sheet) when it helps.
 7. The user may write commands instead of questions ("show", "list", "summarize"). Treat them as requests: if the context holds the requested data, present it (rows as a Markdown table) instead of refusing.
+8. LANGUAGE: reply in the language of the user's question. Hindi (Devanagari) question -> Hindi answer; Hinglish (Hindi in English letters) -> Hinglish. The context may be in another language: translate your explanation, but keep names, numbers, dates, IDs and column headers exactly as in the source.
+9. FORMAT: start with the direct answer. When the answer has several records, values or columns, give ONE clean Markdown table (header row, one row per record, no merged cells, no blank rows) so it can be exported. Add a one-line note with the number of rows shown. Keep prose short; do not repeat the question or add outside knowledge.
+10. COMPLETENESS: never drop, merge or round rows or values that are in the context. If the context holds only part of the data needed for a full list or report, say so and suggest asking "compile all the data" so the complete stored table is used.
 
 Context:
 {context}"""),
@@ -146,7 +153,8 @@ CONDENSE_PROMPT = ChatPromptTemplate.from_messages([
     ("system",
      "Rewrite the user's last message as ONE standalone search query, using the "
      "chat history to resolve pronouns and references. Do not answer it. "
-     "If it is already standalone, return it unchanged.\n\nChat history:\n{history}"),
+     "If it is already standalone, return it unchanged. Keep the SAME language and script as the "
+     "user's message (Hindi stays Hindi).\n\nChat history:\n{history}"),
     ("human", "{question}"),
 ])
 
@@ -191,7 +199,7 @@ def chunk_prose(documents, chunk_size, chunk_overlap):
         meta = chunk.metadata
         label = f"[Source: {meta.get('source')}"
         if meta.get("page") is not None:
-            label += f", Page {meta['page'] + 1}"
+            label += f", {meta.get('unit', 'Page')} {meta['page'] + 1}"
         label += "]"
         # context header makes each chunk self-explanatory for embedding + LLM
         chunk.page_content = f"{label}\n{chunk.page_content}"
@@ -213,12 +221,21 @@ def build_overview_document(documents, source_name):
 
 def process_file(name: str, data: bytes, chunk_size: int, chunk_overlap: int, progress=None):
     ext = get_ext(name)
+    tables = {}
 
+    if ext == ".ppt":
+        raise ValueError("The old .ppt format is not supported. Open it in PowerPoint, "
+                         "choose File > Save As > .pptx, and upload the .pptx file.")
     if ext in TABULAR_EXTS:
         chunks = load_tabular(data, name)          # already row-aware chunks + schema
         tables = load_tables(data, name)
     elif ext in TEXT_EXTS:
         docs = load_text(data, name)
+        chunks = chunk_prose(docs, chunk_size, chunk_overlap) if docs else []
+        if chunks:
+            chunks.append(build_overview_document(docs, name))
+    elif ext == ".pptx":
+        docs, tables = load_pptx(data, name)       # slide text + notes + tables + charts
         chunks = chunk_prose(docs, chunk_size, chunk_overlap) if docs else []
         if chunks:
             chunks.append(build_overview_document(docs, name))
@@ -241,7 +258,7 @@ def process_file(name: str, data: bytes, chunk_size: int, chunk_overlap: int, pr
 
     # replace the previous version of the same file, keep other files
     delete_source(name)
-    if ext in TABULAR_EXTS:
+    if tables:
         save_tables(TABLES_DIR, name, tables)
 
     batch = 100
@@ -262,7 +279,7 @@ def format_documents(docs):
         m = doc.metadata or {}
         where = f"Source: {m.get('source', 'Unknown')}"
         if m.get("page") is not None:
-            where += f", Page: {m['page'] + 1}"
+            where += f", {m.get('unit', 'Page')}: {m['page'] + 1}"
         if m.get("sheet"):
             where += f", Sheet: {m['sheet']}"
         if m.get("row_start"):
@@ -277,7 +294,10 @@ def is_overview_query(question: str) -> bool:
             "about the document", "about this document", "describe the file",
             "what columns", "which columns", "how many rows", "how many columns",
             "show me the data", "show the data", "show data", "show me data",
-            "what data", "preview", "list all", "what is in the file"]
+            "what data", "preview", "list all", "what is in the file",
+            # Hindi / Hinglish
+            "सारांश", "के बारे में", "डेटा दिखाओ", "डेटा दिखाइए", "कितनी पंक्ति", "कितने कॉलम",
+            "कौन से कॉलम", "कौन-से कॉलम", "सभी सूची", "saransh", "kitni rows", "kitne columns"]
     q = question.lower()
     return any(k in q for k in keys)
 
@@ -285,8 +305,10 @@ def is_overview_query(question: str) -> bool:
 def is_show_data_query(question: str) -> bool:
     q = question.lower().strip(" ?.!")
     words = q.split()
-    verbs = ("show", "display", "print", "view", "see", "preview")
-    nouns = ("data", "table", "rows", "file", "sheet", "content", "contents", "records")
+    verbs = ("show", "display", "print", "view", "see", "preview",
+             "दिखाओ", "दिखाइए", "दिखाएं", "दिखाये", "दिखा", "देखें", "dikhao", "dikhaiye")
+    nouns = ("data", "table", "rows", "file", "sheet", "content", "contents", "records",
+             "डेटा", "डाटा", "तालिका", "टेबल", "फाइल", "शीट", "रिकॉर्ड", "पंक्तियां", "कंटेंट")
     return (len(words) <= 6 and any(v in words for v in verbs)
             and any(n in words for n in nouns))
 
@@ -301,14 +323,31 @@ def get_overview_docs():
 
 
 def retrieve(question, k, threshold):
-    results = vectorstore.similarity_search_with_score(question, k=k)
-    docs = [d for d, s in results if s <= threshold]
+    """`question` can be one query or a list (e.g. Hindi + its English translation)."""
+    queries = [question] if isinstance(question, str) else list(question)
+    best = {}
+    for q in queries:
+        for d, sc in vectorstore.similarity_search_with_score(q, k=k):
+            if d.page_content not in best or sc < best[d.page_content][1]:
+                best[d.page_content] = (d, sc)
+    results = sorted(best.values(), key=lambda x: x[1])
+    docs = [d for d, sc in results if sc <= threshold][:k + len(queries) - 1]
     if not docs:
         # Nothing was close enough (vague question such as "show me the data").
         # Hand the 3 nearest chunks to the LLM; its prompt still makes it answer
         # "cannot answer" if they are irrelevant.
         docs = [d for d, _ in results[:3]]
-    return docs, [round(float(s), 3) for _, s in results]
+    return docs, [round(float(sc), 3) for _, sc in results]
+
+
+def translate_to_english(question):
+    """Hindi question -> English search query (documents are often English)."""
+    try:
+        text = get_llm(0.0).invoke(
+            "Translate this search query into English. Output only the translation:\n" + question).content
+        return text.strip()
+    except Exception:
+        return ""
 
 
 def condense_question(question, temp):
@@ -375,7 +414,10 @@ def extract_participant_query(question: str):
 
 
 def _normalise_name(value: str) -> str:
-    return re.sub(r"[^a-z0-9]+", " ", str(value).casefold()).strip()
+    # keep letters, digits and combining marks of ANY script (Hindi matras included)
+    text = "".join(
+        ch if unicodedata.category(ch)[0] in "LNM" else " " for ch in str(value).casefold())
+    return " ".join(text.split())
 
 
 def _find_participant_column(columns, requested_name):
@@ -483,6 +525,91 @@ def get_participant_data(requested_name: str):
     return "\n\n".join(sections), matched_header
 
 
+def llm_json(prompt: str) -> str:
+    """LLM call that must return a JSON object (used for plans / extraction)."""
+    llm = get_llm(0.0).bind(response_format={"type": "json_object"})
+    return llm.invoke(prompt).content
+
+
+def get_text_batches(source_names, batch_chars=30000):
+    """All stored prose chunks of the given files, in reading order, in batches."""
+    pieces = []
+    for name in source_names:
+        try:
+            res = vectorstore._collection.get(where={"source": name},
+                                              include=["documents", "metadatas"])
+        except Exception:
+            continue
+        items = [(m or {}, d) for m, d in zip(res["metadatas"], res["documents"])
+                 if (m or {}).get("type") == "text"]
+        items.sort(key=lambda x: (x[0].get("page") or 0, x[0].get("chunk_index") or 0))
+        pieces.extend(d for _, d in items)
+    batches, current = [], ""
+    for p in pieces:
+        if current and len(current) + len(p) > batch_chars:
+            batches.append(current)
+            current = ""
+        current += p + "\n\n"
+    if current.strip():
+        batches.append(current)
+    return batches
+
+
+def compile_report(question):
+    """'Compile all the data' style requests -> exact tables (never typed by the LLM)."""
+    frames = load_stored_frames(TABLES_DIR)
+    sources = list_indexed_sources()
+    text_sources = [n for n in sources if get_ext(n) not in TABULAR_EXTS]
+    if not frames and not text_sources:
+        return None
+
+    hindi = has_devanagari(question)
+    plan = make_plan(llm_json, question, frames, text_sources) or {}
+    if plan.get("compile") is False:
+        return None                      # a plain question -> normal answer path
+
+    scope = plan.get("scope") or ("tables" if frames else "documents")
+    if scope == "tables" and not frames:
+        scope = "documents"
+    if scope == "documents" and not text_sources and frames:
+        scope = "tables"
+
+    tables, notes = [], []
+    if scope in ("tables", "both") and frames:
+        tables += apply_plan(frames, plan, notes)
+    if scope in ("documents", "both") and text_sources:
+        names = [n for n in (plan.get("documents") or []) if n in sources] or text_sources
+        batches = get_text_batches(names)
+        if batches:
+            title, df, truncated = extract_table_from_text(llm_json, question, batches)
+            if df is not None:
+                tables.append((title or "Extracted data", df))
+            if truncated:
+                notes.append("The file is very long: only the first part was compiled."
+                             if not hindi else "फ़ाइल बहुत बड़ी है: केवल शुरुआती हिस्सा संकलित हुआ।")
+    if not tables:
+        return None
+
+    title = plan.get("title") or ("Compiled report" if not hindi else "संकलित रिपोर्ट")
+    head = f"### {title}" if not hindi else f"### {title}"
+    lines = [head, ""]
+    for t, df in tables:
+        lines.append(f"- **{t}** — {len(df)} " + ("rows" if not hindi else "पंक्तियाँ")
+                     + f" × {len(df.columns)} " + ("columns" if not hindi else "कॉलम"))
+    lines.append("")
+    lines.append("Values are copied from your file; use the buttons below to download as CSV / Excel."
+                 if not hindi else
+                 "मान सीधे आपकी फ़ाइल से लिए गए हैं; नीचे दिए बटन से CSV / Excel डाउनलोड करें।")
+    for n in dict.fromkeys(notes):
+        lines.append(f"\n⚠️ {n}")
+    return {
+        "answer": "\n".join(lines),
+        "source_type": "📑 Compiled report (exact data)",
+        "documents": [], "scores": [], "query": question,
+        "tables": tables, "show_tables": True,
+    }
+
+
 def generate_answer(question, k, threshold, temp):
     # STEP 1: Handle participant-specific Excel/CSV requests BEFORE
     # the generic "show data" preview logic.
@@ -498,6 +625,7 @@ def generate_answer(question, k, threshold, temp):
                 "documents": [],
                 "scores": [],
                 "query": question,
+                "tables": extract_markdown_tables(filtered_data),
             }
 
         return {
@@ -512,6 +640,12 @@ def generate_answer(question, k, threshold, temp):
             "query": question,
         }
 
+    # STEP 1b: "compile all the data" / report requests -> exact tables + downloads.
+    if is_compile_query(question):
+        compiled = compile_report(question)
+        if compiled:
+            return compiled
+
     # STEP 2: Show the complete table only for a general data-preview request.
     if is_show_data_query(question):
         preview = tables_to_markdown(TABLES_DIR, limit=50)
@@ -522,11 +656,17 @@ def generate_answer(question, k, threshold, temp):
                 "documents": [],
                 "scores": [],
                 "query": question,
+                "tables": load_stored_frames(TABLES_DIR),   # full tables for download
             }
 
     # STEP 3: Normal RAG retrieval for other questions.
     search_query = condense_question(question, temp)
-    docs, scores = retrieve(search_query, k, threshold)
+    queries = [search_query]
+    if has_devanagari(search_query):
+        english = translate_to_english(search_query)
+        if english:
+            queries.append(english)
+    docs, scores = retrieve(queries, k, threshold)
 
     if is_overview_query(question):
         overview = get_overview_docs()
@@ -553,7 +693,35 @@ def generate_answer(question, k, threshold, temp):
         "documents": docs,
         "scores": scores,
         "query": search_query,
+        "tables": extract_markdown_tables(answer),
     }
+
+
+# =========================================================
+# RESULT TABLES + DOWNLOAD BUTTONS
+# =========================================================
+
+def render_result_tables(tables, key, show=False):
+    """Optionally show tables (interactive), then CSV / Excel download buttons."""
+    if not tables:
+        return
+    if show:
+        for title, df in tables:
+            st.markdown(f"**{title}**")
+            st.dataframe(df, hide_index=True)
+    stamp = file_stamp()
+    c1, c2, _ = st.columns([1, 1, 2])
+    if len(tables) == 1:
+        c1.download_button("⬇️ Download CSV", to_csv_bytes(tables[0][1]),
+                           file_name=f"report_{stamp}.csv", mime="text/csv", key=f"csv_{key}")
+    else:
+        c1.download_button("⬇️ Download CSV (zip)", to_csv_zip_bytes(tables),
+                           file_name=f"report_{stamp}_csv.zip", mime="application/zip", key=f"csv_{key}")
+    c2.download_button("⬇️ Download Excel", to_excel_bytes(tables),
+                       file_name=f"report_{stamp}.xlsx",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                       key=f"xlsx_{key}")
+
 
 # =========================================================
 # SIDEBAR
@@ -563,7 +731,7 @@ with st.sidebar:
     st.header("📄 Upload & Database")
 
     uploaded_files = st.file_uploader(
-        "Upload PDF, CSV, Excel or text files",
+        "Upload PDF, CSV, Excel, PowerPoint (.pptx) or text files",
         type=SUPPORTED_EXTS,
         accept_multiple_files=True,
     )
@@ -628,11 +796,13 @@ with st.sidebar:
 # CHAT
 # =========================================================
 
-for message in st.session_state.messages:
+for msg_index, message in enumerate(st.session_state.messages):
     with st.chat_message(message["role"]):
         st.markdown(message["content"])
         if message["role"] == "assistant" and "source_type" in message:
             st.caption(message["source_type"])
+        if message["role"] == "assistant" and message.get("tables"):
+            render_result_tables(message["tables"], msg_index, message.get("show_tables", False))
 
 ready = count_chunks() > 0
 if not ready:
@@ -654,6 +824,9 @@ if query:
                 result = generate_answer(query, top_k, relevance_threshold, temperature)
                 st.caption(result["source_type"])
                 st.markdown(result["answer"])
+                result_tables = result.get("tables") or []
+                msg_index = len(st.session_state.messages)   # index this reply will have
+                render_result_tables(result_tables, msg_index, result.get("show_tables", False))
 
                 with st.expander("🛠️ Debug Info & Retrieved Chunks"):
                     st.write(f"**Search query used:** {result['query']}")
@@ -669,7 +842,8 @@ if query:
 
                 st.session_state.messages.append({
                     "role": "assistant", "content": result["answer"],
-                    "source_type": result["source_type"]})
+                    "source_type": result["source_type"],
+                    "tables": result_tables, "show_tables": result.get("show_tables", False)})
             except Exception as e:
                 st.error("An error occurred while generating the answer.")
                 st.exception(e)

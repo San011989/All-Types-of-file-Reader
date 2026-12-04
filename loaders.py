@@ -18,7 +18,8 @@ from langchain_core.documents import Document
 
 TABULAR_EXTS = {".csv", ".xlsx", ".xls"}
 TEXT_EXTS = {".txt", ".md"}
-SUPPORTED_EXTS = ["pdf", "csv", "xlsx", "xls", "txt", "md"]
+PPTX_EXTS = {".pptx"}
+SUPPORTED_EXTS = ["pdf", "csv", "xlsx", "xls", "txt", "md", "pptx", "ppt"]
 
 # Max characters of row text per chunk (whole rows only).
 ROW_CHUNK_CHARS = 1500
@@ -275,3 +276,113 @@ def load_text(data: bytes, filename: str) -> list:
     if not text.strip():
         return []
     return [Document(page_content=text, metadata={"source": filename})]
+
+
+# ---------------------------------------------------------------------
+# PowerPoint (.pptx)
+# ---------------------------------------------------------------------
+
+PPTX_OCR_MAX_IMAGES = 30   # OCR of pictures inside slides (needs Tesseract)
+
+
+def _is_group(shape, group_type) -> bool:
+    try:
+        return shape.shape_type == group_type
+    except NotImplementedError:
+        return False
+
+
+def _walk_shapes(shapes, group_type):
+    for sh in sorted(shapes, key=lambda s: (s.top or 0, s.left or 0)):
+        if _is_group(sh, group_type):
+            yield from _walk_shapes(sh.shapes, group_type)
+        else:
+            yield sh
+
+
+def _table_text(clean: pd.DataFrame) -> str:
+    lines = []
+    for idx, row in enumerate(clean.itertuples(index=False), start=1):
+        parts = [f"{c}: {v}" for c, v in zip(clean.columns, row) if v != ""]
+        lines.append(f"Row {idx} | " + " | ".join(parts))
+    return "\n".join(lines)
+
+
+def load_pptx(data: bytes, filename: str):
+    """Returns (documents_one_per_slide, {table_name: DataFrame}).
+    Reads slide text, tables, chart data, speaker notes and (if Tesseract is
+    installed) text inside pictures. Tables and charts are also returned as
+    DataFrames so they can be compiled / downloaded exactly."""
+    try:
+        from pptx import Presentation
+        from pptx.enum.shapes import MSO_SHAPE_TYPE
+    except ImportError as error:
+        raise RuntimeError(
+            "Reading PowerPoint files needs 'python-pptx'. Add it to requirements.txt."
+        ) from error
+
+    prs = Presentation(BytesIO(data))
+    docs, frames, ocr_used = [], {}, 0
+
+    for n, slide in enumerate(prs.slides, start=1):
+        title = ""
+        try:
+            if slide.shapes.title is not None:
+                title = _norm(slide.shapes.title.text)
+        except Exception:
+            pass
+        parts, t_no, c_no = [], 0, 0
+
+        for sh in _walk_shapes(slide.shapes, MSO_SHAPE_TYPE.GROUP):
+            try:
+                if getattr(sh, "has_table", False) and sh.has_table:
+                    t_no += 1
+                    rows = [[_norm(c.text) for c in r.cells] for r in sh.table.rows]
+                    clean, _ = _promote_header(pd.DataFrame(rows, dtype=str))
+                    if not clean.empty:
+                        frames[f"Slide {n} Table {t_no}"] = clean
+                        parts.append(f"Table {t_no}:\n" + _table_text(clean))
+                elif getattr(sh, "has_chart", False) and sh.has_chart:
+                    c_no += 1
+                    plot = sh.chart.plots[0]
+                    cats = [_norm(c) for c in plot.categories]
+                    data_cols = {"Category": cats}
+                    for s in plot.series:
+                        data_cols[_norm(s.name) or f"Series {len(data_cols)}"] = [
+                            "" if v is None else str(v) for v in s.values]
+                    chart_df = pd.DataFrame(data_cols, dtype=str)
+                    frames[f"Slide {n} Chart {c_no}"] = chart_df
+                    parts.append(f"Chart {c_no}:\n" + _table_text(chart_df))
+                elif sh.has_text_frame:
+                    text = "\n".join(
+                        " ".join(p.text.split()) for p in sh.text_frame.paragraphs
+                        if p.text.strip())
+                    if text and text != title:
+                        parts.append(text)
+                elif sh.shape_type == MSO_SHAPE_TYPE.PICTURE and ocr_used < PPTX_OCR_MAX_IMAGES:
+                    width, height = sh.image.size
+                    if width >= 200 and height >= 100:
+                        ocr_used += 1
+                        import pytesseract
+                        from PIL import Image
+                        text = pytesseract.image_to_string(Image.open(BytesIO(sh.image.blob))).strip()
+                        if len(text) > 10:
+                            parts.append("(Text inside image) " + " ".join(text.split()))
+            except Exception:
+                continue  # one unreadable shape must not break the slide
+
+        try:
+            if slide.has_notes_slide:
+                notes = slide.notes_slide.notes_text_frame.text.strip()
+                if notes:
+                    parts.append("Speaker notes: " + notes)
+        except Exception:
+            pass
+
+        body = "\n".join(parts).strip()
+        if not title and not body:
+            continue
+        content = f"Slide {n}" + (f" - {title}" if title else "") + ("\n" + body if body else "")
+        docs.append(Document(page_content=content,
+                             metadata={"source": filename, "page": n - 1, "unit": "Slide"}))
+    return docs, frames
