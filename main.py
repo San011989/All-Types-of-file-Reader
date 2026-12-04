@@ -210,8 +210,14 @@ def chunk_prose(documents, chunk_size, chunk_overlap):
 
 def build_overview_document(documents, source_name):
     sample = "\n\n".join(d.page_content for d in documents[:5])[:8000]
+    outline = ""
+    if documents and (documents[0].metadata or {}).get("unit") == "Slide":
+        titles = [d.page_content.splitlines()[0][:90] for d in documents[:150]]
+        outline = (f"This is a PowerPoint with {len(documents)} slides. Slide outline:\n"
+                   + "\n".join(titles) + "\n\n")
     prompt = ("Provide a comprehensive overview of what this document contains, including "
-              "its main topics, subject and key themes, based on these initial pages:\n\n" + sample)
+              "its main topics, subject, key themes, and the kind of data (tables, charts) it holds, "
+              "based on this outline and these initial pages:\n\n" + outline + sample)
     text = get_llm(0.0).invoke(prompt).content
     return Document(
         page_content=f"DOCUMENT OVERVIEW AND SUMMARY:\nFile Name: {source_name}\n\n{text}",
@@ -316,7 +322,18 @@ def is_overview_query(question: str) -> bool:
             "सारांश", "के बारे में", "डेटा दिखाओ", "डेटा दिखाइए", "कितनी पंक्ति", "कितने कॉलम",
             "कौन से कॉलम", "कौन-से कॉलम", "सभी सूची", "saransh", "kitni rows", "kitne columns"]
     q = question.lower()
-    return any(k in q for k in keys)
+    if any(k in q for k in keys):
+        return True
+    patterns = [
+        r"\bwhat('?s| is| are)?\s+(there\s+)?(in|inside)\b",
+        r"\bwhat does (it|this|the)\b.*\b(contain|have|include|say|cover)",
+        r"\bcontents?\b",
+        r"\b(tell|explain|describe|brief|give)\b.*\b(document|file|ppt|presentation|slides?|deck|sheet|pdf)\b",
+        r"\babout (this|the) (document|file|ppt|presentation|deck|pdf|sheet)\b",
+        r"\bwhat('?s| is) (this|the) (document|file|ppt|presentation|deck|pdf)\b",
+        r"में क्या", r"क्या लिखा", r"क्या-क्या", r"दस्तावेज़ के बारे", r"डॉक्यूमेंट के बारे",
+    ]
+    return any(re.search(p, q) for p in patterns)
 
 
 def is_show_data_query(question: str) -> bool:
@@ -572,6 +589,22 @@ def get_text_batches(source_names, batch_chars=30000):
     return batches
 
 
+def stored_tables_summary(max_tables=60):
+    """Deterministic list of the tables found in the files (CSV / Excel / PPT tables)."""
+    frames = load_stored_frames(TABLES_DIR)
+    if not frames:
+        return ""
+    lines = [f"STORED TABLES IN THE UPLOADED FILES ({len(frames)} tables). "
+             "Ask 'compile all the data' to get any of them in full."]
+    for title, df in frames[:max_tables]:
+        cols = ", ".join(map(str, list(df.columns)[:12]))
+        more = f" (+{len(df.columns) - 12} more)" if len(df.columns) > 12 else ""
+        lines.append(f"- {title}: {len(df)} rows; columns: {cols}{more}")
+    if len(frames) > max_tables:
+        lines.append(f"... and {len(frames) - max_tables} more tables")
+    return "\n".join(lines)
+
+
 def compile_report(question):
     """'Compile all the data' style requests -> exact tables (never typed by the LLM)."""
     frames = load_stored_frames(TABLES_DIR)
@@ -685,7 +718,12 @@ def generate_answer(question, k, threshold, temp):
             queries.append(english)
     docs, scores = retrieve(queries, k, threshold)
 
-    if is_overview_query(question):
+    # Vague question ("what is there in document"): nothing was close enough, so the
+    # fallback chunks are random. Use the file overviews instead of refusing.
+    weak = bool(scores) and min(scores) > threshold
+    if weak:
+        docs = []
+    if weak or is_overview_query(question):
         overview = get_overview_docs()
         # Only the files the search actually touched (all files if nothing matched),
         # each overview capped, so many / wide files cannot flood the context.
@@ -699,6 +737,10 @@ def generate_answer(question, k, threshold, temp):
             total += len(text)
             trimmed.append(Document(page_content=text, metadata=d.metadata))
         overview = trimmed
+        table_summary = stored_tables_summary()
+        if table_summary:
+            overview.append(Document(page_content=table_summary,
+                                     metadata={"source": "stored tables", "type": "overview"}))
         seen = {d.page_content for d in overview}
         docs = overview + [d for d in docs if d.page_content not in seen]
 
